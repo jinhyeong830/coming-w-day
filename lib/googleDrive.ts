@@ -25,15 +25,98 @@ export function missingDriveEnv(): string[] {
   return missing;
 }
 
+let oauth2: InstanceType<typeof auth.OAuth2> | null = null;
 let client: drive_v3.Drive | null = null;
+
+function getOAuth2() {
+  if (oauth2) return oauth2;
+  oauth2 = new auth.OAuth2(CLIENT_ID, CLIENT_SECRET);
+  oauth2.setCredentials({ refresh_token: REFRESH_TOKEN });
+  // access token은 OAuth2 클라이언트가 만료 시 refresh token으로 자동 갱신·캐시한다.
+  return oauth2;
+}
 
 function getDrive(): drive_v3.Drive {
   if (client) return client;
-  const oauth2 = new auth.OAuth2(CLIENT_ID, CLIENT_SECRET);
-  oauth2.setCredentials({ refresh_token: REFRESH_TOKEN });
-  // access token은 OAuth2 클라이언트가 만료 시 refresh token으로 자동 갱신한다.
-  client = drive({ version: "v3", auth: oauth2 });
+  client = drive({ version: "v3", auth: getOAuth2() });
   return client;
+}
+
+/**
+ * 원본 직접 업로드용 resumable 세션을 만든다.
+ * 반환되는 세션 URL로는 이 파일 한 개만 올릴 수 있고(약 1주일 유효), 토큰은 포함되지 않는다.
+ * origin을 함께 보내야 Google이 해당 origin의 브라우저 PUT에 CORS 헤더를 붙여준다.
+ */
+export async function createResumableSession(params: {
+  name: string;
+  mimeType: string;
+  size: number;
+  origin: string;
+}): Promise<string> {
+  const { token } = await getOAuth2().getAccessToken();
+  const res = await fetch(
+    "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id",
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json; charset=UTF-8",
+        "X-Upload-Content-Type": params.mimeType,
+        "X-Upload-Content-Length": String(params.size),
+        Origin: params.origin,
+      },
+      body: JSON.stringify({ name: params.name, parents: [DRIVE_FOLDER_ID] }),
+    }
+  );
+  const location = res.headers.get("location");
+  if (!res.ok || !location) {
+    // describeDriveError가 그대로 해석할 수 있는 형태로 던진다(토큰은 포함하지 않는다).
+    const data = await res.json().catch(() => ({}));
+    throw Object.assign(new Error(`resumable session failed (${res.status})`), {
+      response: { status: res.status, data },
+    });
+  }
+  return location;
+}
+
+/**
+ * 모든 하객의 업로드가 한 계정으로 몰리므로, 식 직후 동시에 많이 올리면 Drive 쓰기 속도 제한
+ * (429 / rateLimitExceeded)에 걸릴 수 있다. 그 경우에만 1s → 2s → 4s(+지터) 기다렸다가 다시 시도한다.
+ */
+export async function withRateLimitBackoff<T>(fn: () => Promise<T>, tag: string): Promise<T> {
+  const delays = [1000, 2000, 4000];
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fn();
+    } catch (error) {
+      if (describeDriveError(error).kind !== "rate_limit" || attempt >= delays.length) throw error;
+      console.warn(`[${tag}:rate_limit] retry ${attempt + 1}/${delays.length}`);
+      await new Promise((r) => setTimeout(r, delays[attempt] + Math.random() * 500));
+    }
+  }
+}
+
+/** Drive 오류를 kind별로 서버 로그에 남긴다(민감 정보 없이). */
+export function logDriveError(tag: string, error: unknown) {
+  const info = describeDriveError(error);
+  if (info.kind === "invalid_grant") {
+    console.error(
+      `[${tag}:auth] invalid_grant — GOOGLE_REFRESH_TOKEN이 만료되었거나 취소되었습니다. ` +
+        "OAuth Playground에서 refresh token을 다시 발급해 환경변수를 교체하고 재배포하세요.",
+      { status: info.status, message: info.message }
+    );
+  } else if (info.kind === "folder_not_found") {
+    console.error(
+      `[${tag}:drive] 폴더를 찾을 수 없습니다(404). GOOGLE_DRIVE_FOLDER_ID가 맞는지, ` +
+        "drive.file 범위에서 같은 OAuth 클라이언트로 만든 폴더인지 확인하세요.",
+      info
+    );
+  } else if (info.kind === "quota") {
+    console.error(`[${tag}:drive:quota] 드라이브 저장 공간이 가득 찼습니다.`, info);
+  } else {
+    console.error(`[${tag}:drive:${info.kind}]`, info);
+  }
+  return info;
 }
 
 export async function uploadToDrive(params: {

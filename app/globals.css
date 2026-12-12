@@ -636,6 +636,12 @@ h1, h2, h3 { font-family: var(--serif); font-weight: 500; letter-spacing: -0.01e
 .photo-hint { margin-top: 10px; font-size: .74rem; color: var(--gray); letter-spacing: .02em; }
 .photo-sheet-status .photo-hint { margin-top: 8px; }
 .photo-thumb.is-error { outline: 1px solid var(--accent); outline-offset: -1px; }
+.photo-thumb-more {
+  display: flex; align-items: center; justify-content: center;
+  font-family: var(--serif); font-size: 1.05rem; color: var(--ink-soft); font-variant-numeric: tabular-nums;
+}
+.photo-clear-link { margin-left: 10px; font-size: .74rem; color: var(--gray); text-decoration: underline; text-underline-offset: 3px; }
+.photo-clear-link:hover { color: var(--ink); }
 .photo-error-text { display: inline-block; margin-top: 6px; color: var(--accent); font-size: .8rem; }
 .photo-more-link {
   display: block; margin: 16px auto 0; font-size: .78rem; letter-spacing: .06em; color: var(--gray);

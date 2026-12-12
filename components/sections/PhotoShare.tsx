@@ -13,8 +13,31 @@ type PhotoStatus = "pending" | "uploading" | "done" | "error";
 type SelectedPhoto = { id: number; file: File; url: string; status: PhotoStatus; error?: string };
 type Step = "select" | "uploading" | "result";
 
-const MAX_PHOTOS = 30;
+const MAX_PHOTOS = 200;
+// 선택한 원본 합계 기준(업로드 전 압축되므로 실제 전송량은 훨씬 작다).
+const MAX_TOTAL_BYTES = 1024 * 1024 * 1024;
+// 동시에 처리(압축+전송)하는 장수. 휴대폰 메모리와 Drive 쓰기 속도 제한을 고려해 3장으로 둔다.
+const CONCURRENCY = 3;
+// 미리보기는 이 개수까지만 그린다. 원본 수백 장을 한꺼번에 디코딩하면 iOS/인앱 브라우저가 튕길 수 있다.
+const PREVIEW_LIMIT = 24;
 const REQUEST_TIMEOUT_MS = 90_000;
+
+function formatBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024 / 1024).toFixed(2)}GB`;
+  return `${Math.max(1, Math.round(bytes / 1024 / 1024))}MB`;
+}
+
+type WakeLockLike = { release: () => Promise<void> };
+
+/** 업로드 중 화면이 꺼지면 전송이 멈추므로 가능하면 화면 켜짐을 유지한다(미지원 브라우저는 무시). */
+async function requestWakeLock(): Promise<WakeLockLike | null> {
+  try {
+    const nav = navigator as Navigator & { wakeLock?: { request: (type: "screen") => Promise<WakeLockLike> } };
+    return (await nav.wakeLock?.request("screen")) ?? null;
+  } catch {
+    return null;
+  }
+}
 
 class UploadError extends Error {
   constructor(message: string, readonly retryable: boolean) {
@@ -25,12 +48,65 @@ class UploadError extends Error {
 /**
  * 사이트 내부 업로드 UX (Google Drive는 사용자에게 절대 노출되지 않는다).
  *
- *   사용자 → 이 업로드 UI → (클라이언트에서 4MB 이하로 압축) → POST /api/photos (한 장씩)
- *          → 서버가 내 계정의 OAuth refresh token으로 Drive API 호출 → 지정 폴더에 저장
+ * 기본: 원본 그대로 업로드 (화질·EXIF·색상 프로필 보존)
+ *   1) POST /api/photos/session → 서버가 내 계정의 OAuth refresh token으로 Drive resumable 세션 생성
+ *   2) 브라우저가 받은 세션 URL로 원본 파일을 Google Drive에 직접 PUT (Vercel을 거치지 않아 크기 제한 없음)
+ * 폴백: 원본 업로드가 실패한 사진만 4MB 이하로 압축해 POST /api/photos (서버가 Drive에 업로드)
  *
- * Drive 자격 증명은 서버 환경변수에만 있고 브라우저로는 절대 내려오지 않는다.
+ * 요청당 한 장, 3장씩 동시. Drive 자격 증명은 서버 환경변수에만 있고 브라우저로는 절대 내려오지 않는다.
+ * 세션 URL로는 그 파일 한 개만 올릴 수 있다.
  */
-async function uploadOne(file: File, guestName: string): Promise<void> {
+async function postJson(url: string, data: unknown): Promise<Response> {
+  try {
+    return await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(data),
+    });
+  } catch {
+    throw new UploadError("네트워크 연결이 불안정해요.", true);
+  }
+}
+
+async function failFromResponse(res: Response): Promise<never> {
+  if (res.status === 413) throw new UploadError("사진 용량이 너무 커요.", false);
+  // 호스팅의 413 등은 JSON이 아닐 수 있으므로 파싱 실패를 허용한다.
+  const body = (await res.json().catch(() => null)) as { error?: string } | null;
+  throw new UploadError(body?.error ?? "업로드에 실패했어요.", res.status >= 500 || res.status === 429);
+}
+
+/** 원본 업로드: 세션을 받아 Drive로 직접 PUT. */
+async function uploadOriginal(file: File, guestName: string): Promise<void> {
+  const res = await postJson("/api/photos/session", {
+    fileName: file.name,
+    mimeType: file.type,
+    size: file.size,
+    guestName,
+  });
+  if (!res.ok) await failFromResponse(res);
+  const { uploadUrl, mimeType } = (await res.json()) as { uploadUrl: string; mimeType: string };
+
+  // 느린 회선에서도 큰 원본이 끊기지 않도록 용량에 비례해 넉넉히 기다린다(약 64KB/s 기준 + 60초).
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 60_000 + Math.ceil(file.size / 64));
+  let put: Response;
+  try {
+    put = await fetch(uploadUrl, {
+      method: "PUT",
+      headers: { "Content-Type": mimeType },
+      body: file,
+      signal: controller.signal,
+    });
+  } catch {
+    throw new UploadError("네트워크 연결이 불안정해요.", true);
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!put.ok) throw new UploadError("업로드에 실패했어요.", put.status >= 500 || put.status === 429);
+}
+
+/** 압축 업로드(폴백): 4MB 이하로 줄여 서버를 거쳐 업로드. */
+async function uploadCompressed(file: File, guestName: string): Promise<void> {
   let prepared: File;
   try {
     prepared = await prepareImageForUpload(file);
@@ -55,25 +131,27 @@ async function uploadOne(file: File, guestName: string): Promise<void> {
   } finally {
     clearTimeout(timer);
   }
-
-  if (res.ok) return;
-  if (res.status === 413) throw new UploadError("사진 용량이 너무 커요.", false);
-  // 호스팅의 413 등은 JSON이 아닐 수 있으므로 파싱 실패를 허용한다.
-  const body = (await res.json().catch(() => null)) as { error?: string } | null;
-  throw new UploadError(body?.error ?? "업로드에 실패했어요.", res.status >= 500 || res.status === 429);
+  if (!res.ok) await failFromResponse(res);
 }
 
-/** 네트워크/서버 오류는 한 번 더 자동 재시도한다. */
+/** 네트워크/서버 오류는 1.5초 뒤 한 번 더 시도한다. */
+async function retryOnce(fn: () => Promise<void>): Promise<void> {
+  try {
+    await fn();
+  } catch (error) {
+    if (!(error instanceof UploadError && error.retryable)) throw error;
+    await new Promise((r) => setTimeout(r, 1500));
+    await fn();
+  }
+}
+
+/** 원본 업로드를 먼저 시도하고, 끝내 실패하면 압축본으로라도 보낸다. */
 async function uploadWithRetry(file: File, guestName: string): Promise<void> {
   try {
-    await uploadOne(file, guestName);
+    await retryOnce(() => uploadOriginal(file, guestName));
   } catch (error) {
-    if (error instanceof UploadError && error.retryable) {
-      await new Promise((r) => setTimeout(r, 1500));
-      await uploadOne(file, guestName);
-      return;
-    }
-    throw error;
+    console.warn("[photo-share] 원본 업로드 실패 → 압축 업로드로 재시도", error);
+    await retryOnce(() => uploadCompressed(file, guestName));
   }
 }
 
@@ -146,11 +224,28 @@ function PhotoModal({ onClose }: { onClose: () => void }) {
     const files = Array.from(e.target.files ?? []);
     e.target.value = "";
     if (files.length === 0) return;
-    const room = MAX_PHOTOS - photosRef.current.length;
-    if (files.length > room) {
-      showToast(`한 번에 최대 ${MAX_PHOTOS}장까지 올릴 수 있습니다.`);
+    let count = photosRef.current.length;
+    let total = photosRef.current.reduce((sum, p) => sum + p.file.size, 0);
+    const accepted: File[] = [];
+    let hitCount = false;
+    let hitSize = false;
+    for (const file of files) {
+      if (count >= MAX_PHOTOS) {
+        hitCount = true;
+        break;
+      }
+      if (total + file.size >= MAX_TOTAL_BYTES) {
+        hitSize = true;
+        continue; // 더 작은 사진은 아직 들어갈 수 있으므로 계속 본다.
+      }
+      accepted.push(file);
+      count++;
+      total += file.size;
     }
-    const added = files.slice(0, Math.max(0, room)).map((file) => ({
+    if (hitCount) showToast(`한 번에 최대 ${MAX_PHOTOS}장까지 올릴 수 있습니다.`);
+    else if (hitSize) showToast("한 번에 1GB 미만까지 올릴 수 있어 일부 사진은 제외했습니다.");
+    // object URL은 미리보기에 실제로 그려질 때만 디코딩되므로 만들어 두는 것 자체는 가볍다.
+    const added = accepted.map((file) => ({
       id: nextId.current++,
       file,
       url: URL.createObjectURL(file),
@@ -171,22 +266,38 @@ function PhotoModal({ onClose }: { onClose: () => void }) {
     setPhotos((prev) => prev.map((p) => (p.id === id ? { ...p, status, error } : p)));
   }
 
-  /** 대기/실패 상태의 사진만 한 장씩 순차 업로드한다(이미 올라간 사진은 다시 보내지 않는다). */
+  /**
+   * 대기/실패 상태의 사진만 업로드한다(이미 올라간 사진은 다시 보내지 않는다).
+   * 요청 하나에 한 장씩, CONCURRENCY장씩 동시에 처리한다.
+   */
   async function runUpload() {
     const queue = photosRef.current.filter((p) => p.status !== "done");
     if (queue.length === 0) return;
     const name = guestName.trim();
     setStep("uploading");
-    for (let i = 0; i < queue.length; i++) {
-      const photo = queue[i];
-      setProgress({ current: i + 1, total: queue.length });
-      setStatus(photo.id, "uploading");
-      try {
-        await uploadWithRetry(photo.file, name);
-        setStatus(photo.id, "done");
-      } catch (error) {
-        setStatus(photo.id, "error", error instanceof Error ? error.message : "업로드에 실패했어요.");
+    setProgress({ current: 0, total: queue.length });
+    const wakeLock = await requestWakeLock();
+
+    let next = 0;
+    let finished = 0;
+    async function worker() {
+      while (next < queue.length) {
+        const photo = queue[next++];
+        setStatus(photo.id, "uploading");
+        try {
+          await uploadWithRetry(photo.file, name);
+          setStatus(photo.id, "done");
+        } catch (error) {
+          setStatus(photo.id, "error", error instanceof Error ? error.message : "업로드에 실패했어요.");
+        }
+        finished++;
+        setProgress({ current: finished, total: queue.length });
       }
+    }
+    try {
+      await Promise.all(Array.from({ length: Math.min(CONCURRENCY, queue.length) }, worker));
+    } finally {
+      wakeLock?.release().catch(() => {});
     }
     setStep("result");
   }
@@ -226,6 +337,7 @@ function PhotoModal({ onClose }: { onClose: () => void }) {
 
   const doneCount = photos.filter((p) => p.status === "done").length;
   const failed = photos.filter((p) => p.status === "error");
+  const totalBytes = photos.reduce((sum, p) => sum + p.file.size, 0);
 
   return createPortal(
     <div className="photo-modal is-open" aria-hidden="false">
@@ -273,27 +385,17 @@ function PhotoModal({ onClose }: { onClose: () => void }) {
             </button>
             <input type="file" accept="image/*" multiple hidden ref={fileInputRef} onChange={handleFileChange} />
             <p className="photo-hint">
-              한 번에 최대 {MAX_PHOTOS}장 · {photos.length > 0 ? `${photos.length}장 선택됨` : "여러 장 선택할 수 있어요"}
+              {photos.length > 0
+                ? `${photos.length}장 선택됨 · ${formatBytes(totalBytes)}`
+                : `한 번에 최대 ${MAX_PHOTOS}장 · 1GB 미만까지 올릴 수 있어요`}
+              {photos.length > 0 && (
+                <button type="button" className="photo-clear-link" onClick={resetForMore}>
+                  전체 지우기
+                </button>
+              )}
             </p>
 
-            {photos.length > 0 && (
-              <div className="photo-preview-grid">
-                {photos.map((p, i) => (
-                  <div className="photo-thumb" key={p.id}>
-                    {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img src={p.url} alt={`선택한 사진 ${i + 1}`} />
-                    <button
-                      type="button"
-                      className="photo-thumb-remove"
-                      aria-label="사진 삭제"
-                      onClick={() => removePhoto(p.id)}
-                    >
-                      ✕
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
+            <PreviewGrid photos={photos} onRemove={removePhoto} />
 
             <button
               className="btn btn-primary photo-upload-btn"
@@ -351,22 +453,7 @@ function PhotoModal({ onClose }: { onClose: () => void }) {
               <br />
               <span className="photo-error-text">{failed[0].error}</span>
             </p>
-            <div className="photo-preview-grid">
-              {failed.map((p, i) => (
-                <div className="photo-thumb is-error" key={p.id}>
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img src={p.url} alt={`실패한 사진 ${i + 1}`} />
-                  <button
-                    type="button"
-                    className="photo-thumb-remove"
-                    aria-label="이 사진 빼기"
-                    onClick={() => removePhoto(p.id)}
-                  >
-                    ✕
-                  </button>
-                </div>
-              ))}
-            </div>
+            <PreviewGrid photos={failed} onRemove={removePhoto} isError />
             <button className="btn btn-primary photo-upload-btn" type="button" onClick={runUpload}>
               실패한 사진 다시 올리기
             </button>
@@ -375,5 +462,43 @@ function PhotoModal({ onClose }: { onClose: () => void }) {
       </div>
     </div>,
     document.body
+  );
+}
+
+/** 앞쪽 일부만 썸네일로 그리고, 나머지는 "+N" 타일로 묶는다(수백 장 디코딩 방지). */
+function PreviewGrid({
+  photos,
+  onRemove,
+  isError = false,
+}: {
+  photos: SelectedPhoto[];
+  onRemove: (id: number) => void;
+  isError?: boolean;
+}) {
+  if (photos.length === 0) return null;
+  const overflow = photos.length > PREVIEW_LIMIT;
+  const visible = overflow ? photos.slice(0, PREVIEW_LIMIT - 1) : photos;
+  return (
+    <div className="photo-preview-grid">
+      {visible.map((p, i) => (
+        <div className={isError ? "photo-thumb is-error" : "photo-thumb"} key={p.id}>
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img src={p.url} alt={`${isError ? "실패한" : "선택한"} 사진 ${i + 1}`} loading="lazy" decoding="async" />
+          <button
+            type="button"
+            className="photo-thumb-remove"
+            aria-label={isError ? "이 사진 빼기" : "사진 삭제"}
+            onClick={() => onRemove(p.id)}
+          >
+            ✕
+          </button>
+        </div>
+      ))}
+      {overflow && (
+        <div className="photo-thumb photo-thumb-more" aria-label={`외 ${photos.length - visible.length}장`}>
+          +{photos.length - visible.length}
+        </div>
+      )}
+    </div>
   );
 }
